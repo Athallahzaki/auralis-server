@@ -30,7 +30,11 @@ func (w *rollingWriter) open() error {
 	if err != nil {
 		return err
 	}
-	st, _ := f.Stat()
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return err
+	}
 	w.f, w.size = f, st.Size()
 	return nil
 }
@@ -38,8 +42,15 @@ func (w *rollingWriter) open() error {
 func (w *rollingWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.f == nil {
+		if err := w.open(); err != nil {
+			return 0, err
+		}
+	}
 	if w.size+int64(len(p)) > w.max {
 		w.f.Close()
+		w.f = nil
+		w.size = 0
 		for i := w.keep - 1; i >= 1; i-- {
 			os.Rename(fmt.Sprintf("%s.%d", w.path, i), fmt.Sprintf("%s.%d", w.path, i+1))
 		}

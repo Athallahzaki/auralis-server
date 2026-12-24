@@ -1,4 +1,4 @@
-module ytmserver
+module auralisserver
 
 go 1.22
 

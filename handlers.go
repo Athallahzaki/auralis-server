@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"regexp"
@@ -118,16 +119,28 @@ func (s *Server) handleUpdateCookie(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, 400, "invalid cookie")
 		return
 	}
-	s.db.Exec(`UPDATE users SET yt_cookie=? WHERE id=?`, in.Cookie, userFrom(r).ID)
+	if _, err := s.db.Exec(`UPDATE users SET yt_cookie=? WHERE id=?`, in.Cookie, userFrom(r).ID); err != nil {
+		jsonErr(w, 500, "db error")
+		return
+	}
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
 // ---- YouTube Music proxy ----
 
+type badRequestError string
+
+func (e badRequestError) Error() string { return string(e) }
+
 func (s *Server) ytmHandler(f func(r *http.Request, u User) ([]Section, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		secs, err := f(r, userFrom(r))
 		if err != nil {
+			var bad badRequestError
+			if errors.As(err, &bad) {
+				jsonErr(w, 400, bad.Error())
+				return
+			}
 			slog.Error("youtube music request failed", "path", r.URL.Path, "err", err)
 			jsonErr(w, 502, "youtube music request failed (cookie may have expired)")
 			return
@@ -145,7 +158,9 @@ func (s *Server) handleSearch(r *http.Request, u User) ([]Section, error) {
 	if q == "" {
 		return nil, nil
 	}
-	return s.ytm.Search(r.Context(), modeOf(r), u.Cookie, q, r.URL.Query().Get("filter") != "")
+	f := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("filter")))
+	onlyPrimary := f == "songs" || f == "videos" || f == "1" || f == "true"
+	return s.ytm.Search(r.Context(), modeOf(r), u.Cookie, q, onlyPrimary)
 }
 
 func (s *Server) handleLibrary(r *http.Request, u User) ([]Section, error) {
@@ -155,7 +170,7 @@ func (s *Server) handleLibrary(r *http.Request, u User) ([]Section, error) {
 func (s *Server) handleYTPlaylist(r *http.Request, u User) ([]Section, error) {
 	id := r.PathValue("id")
 	if !browseIDRe.MatchString(id) {
-		return nil, context.Canceled
+		return nil, badRequestError("invalid playlist id")
 	}
 	return s.ytm.Playlist(r.Context(), modeOf(r), u.Cookie, id)
 }
@@ -247,8 +262,15 @@ func (s *Server) getPlaylist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var name string
-	s.db.QueryRow(`SELECT name FROM playlists WHERE id=?`, pid).Scan(&name)
-	rows, _ := s.db.Query(`SELECT video_id, title, artist FROM playlist_tracks WHERE playlist_id=? ORDER BY position`, pid)
+	if err := s.db.QueryRow(`SELECT name FROM playlists WHERE id=?`, pid).Scan(&name); err != nil {
+		jsonErr(w, 500, "db error")
+		return
+	}
+	rows, err := s.db.Query(`SELECT video_id, title, artist FROM playlist_tracks WHERE playlist_id=? ORDER BY position`, pid)
+	if err != nil {
+		jsonErr(w, 500, "db error")
+		return
+	}
 	defer rows.Close()
 	tracks := []map[string]string{}
 	for rows.Next() {
@@ -265,7 +287,10 @@ func (s *Server) deletePlaylist(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, 404, "playlist not found")
 		return
 	}
-	s.db.Exec(`DELETE FROM playlists WHERE id=?`, pid)
+	if _, err := s.db.Exec(`DELETE FROM playlists WHERE id=?`, pid); err != nil {
+		jsonErr(w, 500, "db error")
+		return
+	}
 	w.WriteHeader(204)
 }
 
@@ -305,7 +330,10 @@ func (s *Server) removeTrack(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, 404, "playlist not found")
 		return
 	}
-	s.db.Exec(`DELETE FROM playlist_tracks WHERE playlist_id=? AND video_id=?`, pid, r.PathValue("videoId"))
+	if _, err := s.db.Exec(`DELETE FROM playlist_tracks WHERE playlist_id=? AND video_id=?`, pid, r.PathValue("videoId")); err != nil {
+		jsonErr(w, 500, "db error")
+		return
+	}
 	w.WriteHeader(204)
 }
 
@@ -320,8 +348,11 @@ func (s *Server) addHistory(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, 400, "invalid videoId")
 		return
 	}
-	s.db.Exec(`INSERT INTO history(user_id, video_id, title, artist, played_at) VALUES(?,?,?,?,?)`,
-		userFrom(r).ID, in.VideoID, in.Title, in.Artist, time.Now().Unix())
+	if _, err := s.db.Exec(`INSERT INTO history(user_id, video_id, title, artist, played_at) VALUES(?,?,?,?,?)`,
+		userFrom(r).ID, in.VideoID, in.Title, in.Artist, time.Now().Unix()); err != nil {
+		jsonErr(w, 500, "db error")
+		return
+	}
 	writeJSON(w, 201, map[string]bool{"ok": true})
 }
 
@@ -348,7 +379,11 @@ func (s *Server) getHistory(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) getPrefs(w http.ResponseWriter, r *http.Request) {
-	rows, _ := s.db.Query(`SELECT key, value FROM preferences WHERE user_id=?`, userFrom(r).ID)
+	rows, err := s.db.Query(`SELECT key, value FROM preferences WHERE user_id=?`, userFrom(r).ID)
+	if err != nil {
+		jsonErr(w, 500, "db error")
+		return
+	}
 	defer rows.Close()
 	out := map[string]string{}
 	for rows.Next() {
@@ -369,10 +404,17 @@ func (s *Server) putPrefs(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, 500, "db error")
 		return
 	}
+	defer tx.Rollback()
 	for k, v := range in {
-		tx.Exec(`INSERT INTO preferences(user_id,key,value) VALUES(?,?,?)
-			ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value`, userFrom(r).ID, k, v)
+		if _, err := tx.Exec(`INSERT INTO preferences(user_id,key,value) VALUES(?,?,?)
+			ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value`, userFrom(r).ID, k, v); err != nil {
+			jsonErr(w, 500, "db error")
+			return
+		}
 	}
-	tx.Commit()
+	if err := tx.Commit(); err != nil {
+		jsonErr(w, 500, "db error")
+		return
+	}
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }

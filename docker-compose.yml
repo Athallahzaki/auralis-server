@@ -1,5 +1,5 @@
 services:
-  ytm-server:
+  auralis-server:
     build: .
     restart: unless-stopped
     ports:

@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"math/big"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -107,22 +108,36 @@ func (s *Server) runJob(id, dst string, j *job) {
 	slog.Info("transcoded", "id", id, "dur", time.Since(start).Round(time.Millisecond))
 }
 
-func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, id string) {
-	path, err := s.ensureFile(r.Context(), id)
-	if err != nil {
-		slog.Error("could not prepare audio", "id", id, "err", err)
-		jsonErr(w, 502, "could not fetch audio")
-		return
+func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, id string, download bool) {
+	var f *os.File
+	for attempt := 0; attempt < 2; attempt++ {
+		path, err := s.ensureFile(r.Context(), id)
+		if err != nil {
+			slog.Error("could not prepare audio", "id", id, "err", err)
+			jsonErr(w, 502, "could not fetch audio")
+			return
+		}
+		f, err = os.Open(path)
+		if err == nil {
+			break
+		}
+		// Retry once if a warm file was promoted to cache or cleaned up concurrently.
+		if !os.IsNotExist(err) || attempt == 1 {
+			jsonErr(w, 500, "file error")
+			return
+		}
 	}
-	f, err := os.Open(path)
+	defer f.Close()
+	st, err := f.Stat()
 	if err != nil {
 		jsonErr(w, 500, "file error")
 		return
 	}
-	defer f.Close()
-	st, _ := f.Stat()
 	if rg := r.Header.Get("Range"); rg == "" || strings.HasPrefix(rg, "bytes=0-") {
 		s.db.Exec(`UPDATE tracks SET last_access=? WHERE video_id=?`, time.Now().Unix(), id)
+	}
+	if download {
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.opus"`, id))
 	}
 	w.Header().Set("Content-Type", "audio/ogg")
 	http.ServeContent(w, r, id+".opus", st.ModTime(), f)
@@ -139,7 +154,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		s.handleLive(w, r)
 		return
 	}
-	s.serveFile(w, r, id)
+	s.serveFile(w, r, id, false)
 }
 
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
@@ -148,8 +163,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, 400, "invalid video id")
 		return
 	}
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.opus"`, id))
-	s.serveFile(w, r, id)
+	s.serveFile(w, r, id, true)
 }
 
 // POST /prepare/{id}: warm the next track so skipping is instant.
@@ -198,7 +212,7 @@ func (s *Server) handleQueue(r *http.Request, u User) ([]Section, error) {
 	q := r.URL.Query()
 	vid, pl := q.Get("videoId"), q.Get("playlistId")
 	if (vid == "" && pl == "") || (vid != "" && !videoIDRe.MatchString(vid)) || (pl != "" && !browseIDRe.MatchString(pl)) {
-		return nil, fmt.Errorf("videoId or playlistId required")
+		return nil, badRequestError("videoId or playlistId required")
 	}
 	return s.ytm.Queue(r.Context(), modeOf(r), u.Cookie, vid, pl)
 }
@@ -222,9 +236,15 @@ func (s *Server) setOrder(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 	for i, v := range in.VideoIDs {
-		tx.Exec(`UPDATE playlist_tracks SET position=? WHERE playlist_id=? AND video_id=?`, i, pid, v)
+		if _, err := tx.Exec(`UPDATE playlist_tracks SET position=? WHERE playlist_id=? AND video_id=?`, i, pid, v); err != nil {
+			jsonErr(w, 500, "db error")
+			return
+		}
 	}
-	tx.Commit()
+	if err := tx.Commit(); err != nil {
+		jsonErr(w, 500, "db error")
+		return
+	}
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
@@ -278,10 +298,27 @@ type pairing struct {
 	created                  time.Time
 }
 
+type pairFail struct {
+	count int
+	since time.Time
+}
+
+func clientIP(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
 func (s *Server) pairCleanup() { // caller holds pairMu
 	for c, p := range s.pairs {
 		if time.Since(p.created) > 10*time.Minute {
 			delete(s.pairs, c)
+		}
+	}
+	for ip, f := range s.pairFails {
+		if time.Since(f.since) > 10*time.Minute {
+			delete(s.pairFails, ip)
 		}
 	}
 }
@@ -368,21 +405,27 @@ func (s *Server) handlePairSubmit(w http.ResponseWriter, r *http.Request) {
 		return -1
 	}, in.Code)
 	cookie := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(in.Cookie), "Cookie:"))
+	ip := clientIP(r)
 	s.pairMu.Lock()
 	defer s.pairMu.Unlock()
 	s.pairCleanup()
-	if time.Since(s.pairFailAt) > 10*time.Minute {
-		s.pairFails = 0
-	}
-	if s.pairFails >= 10 {
+	if f := s.pairFails[ip]; f != nil && f.count >= 10 {
 		jsonErr(w, 429, "too many wrong codes, wait a few minutes")
 		return
 	}
 	p, ok := s.pairs[code]
 	if !ok {
-		s.pairFails++
-		s.pairFailAt = time.Now()
+		f := s.pairFails[ip]
+		if f == nil {
+			f = &pairFail{since: time.Now()}
+			s.pairFails[ip] = f
+		}
+		f.count++
 		jsonErr(w, 404, "unknown or expired code")
+		return
+	}
+	if p.cookie != "" {
+		jsonErr(w, 409, "code already used")
 		return
 	}
 	if !validCookie(cookie) {
@@ -396,6 +439,7 @@ func (s *Server) handlePairSubmit(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePairStatus(w http.ResponseWriter, r *http.Request) {
 	code, secret := r.URL.Query().Get("code"), r.URL.Query().Get("secret")
 	s.pairMu.Lock()
+	s.pairCleanup()
 	p, ok := s.pairs[code]
 	if !ok || subtle.ConstantTimeCompare([]byte(secret), []byte(p.secret)) != 1 {
 		s.pairMu.Unlock()
@@ -411,7 +455,10 @@ func (s *Server) handlePairStatus(w http.ResponseWriter, r *http.Request) {
 	s.pairMu.Unlock()
 
 	if p.reauthUser != 0 {
-		s.db.Exec(`UPDATE users SET yt_cookie=? WHERE id=?`, p.cookie, p.reauthUser)
+		if _, err := s.db.Exec(`UPDATE users SET yt_cookie=? WHERE id=?`, p.cookie, p.reauthUser); err != nil {
+			jsonErr(w, 500, "db error")
+			return
+		}
 		writeJSON(w, 200, map[string]string{"status": "done"})
 		return
 	}

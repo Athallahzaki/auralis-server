@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 )
@@ -24,7 +25,7 @@ const (
 const (
 	ytmUA        = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"
 	songsFilter  = "EgWKAQIIAWoMEA4QChADEAQQCRAF"
-	videosFilter = "EgIQAQ%3D%3D"
+	videosFilter = "EgIQAQ=="
 	// Public key embedded in YouTube's own web client (not a secret).
 	ytWebKey = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
 )
@@ -172,7 +173,7 @@ func (y *YTM) LibraryPlaylists(ctx context.Context, mode Mode, cookie string) ([
 // and only exist through the `next` endpoint, so they are routed to Queue.
 func (y *YTM) Playlist(ctx context.Context, mode Mode, cookie, id string) ([]Section, error) {
 	if isRadioID(id) {
-		return y.Queue(ctx, mode, cookie, "", id)
+		return y.Queue(ctx, mode, cookie, "", strings.TrimPrefix(id, "VL"))
 	}
 	if !strings.HasPrefix(id, "VL") && !strings.HasPrefix(id, "MPRE") && !strings.HasPrefix(id, "UC") {
 		id = "VL" + id
@@ -271,6 +272,15 @@ func dig(v any, path ...any) any {
 
 func str(v any) string { s, _ := v.(string); return s }
 
+func sortedKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 func runsText(v any) string {
 	runs, _ := dig(v, "runs").([]any)
 	var sb strings.Builder
@@ -286,8 +296,8 @@ func findThumb(v any) string {
 		if th, ok := t["thumbnails"].([]any); ok && len(th) > 0 {
 			return str(dig(th[len(th)-1], "url"))
 		}
-		for _, c := range t {
-			if u := findThumb(c); u != "" {
+		for _, k := range sortedKeys(t) {
+			if u := findThumb(t[k]); u != "" {
 				return u
 			}
 		}
@@ -399,8 +409,8 @@ func collectSections(v any, out *[]Section) {
 			}
 			return
 		}
-		for _, c := range t {
-			collectSections(c, out)
+		for _, k := range sortedKeys(t) {
+			collectSections(t[k], out)
 		}
 	case []any:
 		for _, c := range t {

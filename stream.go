@@ -61,40 +61,54 @@ func (s *Server) startPipeline(ctx context.Context, id string) (*pipeline, error
 	args := append([]string{}, s.cfg.ExtraArgs...)
 	args = append(args, "-f", "bestaudio/best", "--no-playlist", "--no-warnings", "-q", "-o", "-",
 		"https://music.youtube.com/watch?v="+id)
-	dl := exec.CommandContext(cctx, s.cfg.YtDlp, args...)
-	dlErr := &limitedBuf{}
-	dl.Stderr = dlErr
-	dlOut, err := dl.StdoutPipe()
+	pr, pw, err := os.Pipe()
 	if err != nil {
 		return fail(err)
 	}
+
+	dl := exec.CommandContext(cctx, s.cfg.YtDlp, args...)
+	dlErr := &limitedBuf{}
+	dl.Stderr = dlErr
+	dl.Stdout = pw
 
 	ff := exec.CommandContext(cctx, s.cfg.FFmpeg, "-hide_banner", "-loglevel", "error",
 		"-i", "pipe:0", "-vn", "-map", "0:a:0", "-c:a", "libopus",
 		"-b:a", s.cfg.Bitrate, "-vbr", "on", "-f", "ogg", "pipe:1")
 	ffErr := &limitedBuf{}
 	ff.Stderr = ffErr
-	ff.Stdin = dlOut
+	ff.Stdin = pr
 	ffOut, err := ff.StdoutPipe()
 	if err != nil {
+		pr.Close()
+		pw.Close()
 		return fail(err)
 	}
 
 	if err := dl.Start(); err != nil {
+		pr.Close()
+		pw.Close()
 		return fail(fmt.Errorf("start yt-dlp: %w", err))
 	}
+	// Close parent's write end so ffmpeg sees EOF when yt-dlp exits.
+	pw.Close()
 	if err := ff.Start(); err != nil {
+		pr.Close()
 		cancel()
 		dl.Wait()
 		release()
 		return nil, fmt.Errorf("start ffmpeg: %w", err)
 	}
+	// Close parent's read end so yt-dlp receives EPIPE if ffmpeg exits early.
+	pr.Close()
 
 	p := &pipeline{out: bufio.NewReaderSize(ffOut, 64<<10), cancel: cancel}
 	p.wait = func() error {
 		defer release()
 		defer cancel()
 		e1 := ff.Wait()
+		if e1 != nil {
+			cancel()
+		}
 		e2 := dl.Wait()
 		if e1 != nil {
 			return fmt.Errorf("ffmpeg: %v: %s", e1, ffErr.String())

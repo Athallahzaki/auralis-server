@@ -122,6 +122,9 @@ func (s *Server) evictOnce() {
 			continue
 		}
 		age := float64(now-last) / 86400
+		if age < 0 {
+			age = 0
+		}
 		r.score = float64(plays) / (1 + age)
 		total += r.size
 		all = append(all, r)

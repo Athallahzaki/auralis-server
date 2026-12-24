@@ -32,7 +32,7 @@ func textOf(v any) string {
 	return runsText(v)
 }
 
-func isRadioID(id string) bool { return strings.HasPrefix(id, "RD") }
+func isRadioID(id string) bool { return strings.HasPrefix(id, "RD") || strings.HasPrefix(id, "VLRD") }
 
 func dedupe(items []Item) []Item {
 	seen := map[string]bool{}
@@ -100,8 +100,8 @@ func collectPanel(v any, out *[]Item) {
 			}
 			return
 		}
-		for _, c := range t {
-			collectPanel(c, out)
+		for _, k := range sortedKeys(t) {
+			collectPanel(t[k], out)
 		}
 	case []any:
 		for _, c := range t {
@@ -170,8 +170,8 @@ func findSourceURL(v any) string {
 		if s, ok := t["sources"].([]any); ok && len(s) > 0 {
 			return str(dig(s[len(s)-1], "url"))
 		}
-		for _, c := range t {
-			if u := findSourceURL(c); u != "" {
+		for _, k := range sortedKeys(t) {
+			if u := findSourceURL(t[k]); u != "" {
 				return u
 			}
 		}
@@ -190,8 +190,8 @@ func findDuration(v any) int {
 	case string:
 		return parseDuration(t)
 	case map[string]any:
-		for _, c := range t {
-			if d := findDuration(c); d > 0 {
+		for _, k := range sortedKeys(t) {
+			if d := findDuration(t[k]); d > 0 {
 				return d
 			}
 		}
@@ -281,8 +281,8 @@ func walkYT(v any, c *ytCollected) {
 				return
 			}
 		}
-		for _, ch := range t {
-			walkYT(ch, c)
+		for _, k := range sortedKeys(t) {
+			walkYT(t[k], c)
 		}
 	case []any:
 		for _, ch := range t {

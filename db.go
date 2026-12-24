@@ -41,7 +41,11 @@ func openDB(path string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Serialize writes on a single SQLite connection to avoid SQLITE_BUSY on
+	// concurrent deferred-transaction read-to-write upgrades.
+	db.SetMaxOpenConns(1)
 	if _, err := db.Exec(schema); err != nil {
+		db.Close()
 		return nil, err
 	}
 	return db, nil

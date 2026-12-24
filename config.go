@@ -43,7 +43,7 @@ func LoadConfig() Config {
 		gb = 20
 	}
 	every, err := time.ParseDuration(env("EVICT_INTERVAL", "10m"))
-	if err != nil {
+	if err != nil || every <= 0 {
 		every = 10 * time.Minute
 	}
 	return Config{

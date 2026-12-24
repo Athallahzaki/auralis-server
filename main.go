@@ -23,10 +23,9 @@ type Server struct {
 	jobs   map[string]*job
 	jobsMu sync.Mutex
 
-	pairs      map[string]*pairing
-	pairMu     sync.Mutex
-	pairFails  int
-	pairFailAt time.Time
+	pairs     map[string]*pairing
+	pairMu    sync.Mutex
+	pairFails map[string]*pairFail
 }
 
 type statusWriter struct {
@@ -81,8 +80,12 @@ func main() {
 	}
 	defer db.Close()
 
-	s := &Server{cfg: cfg, db: db, ytm: NewYTM(), sem: make(chan struct{}, envInt("MAX_TRANSCODES", 4)),
-		jobs: map[string]*job{}, pairs: map[string]*pairing{}}
+	maxTranscodes := envInt("MAX_TRANSCODES", 4)
+	if maxTranscodes < 1 {
+		maxTranscodes = 1
+	}
+	s := &Server{cfg: cfg, db: db, ytm: NewYTM(), sem: make(chan struct{}, maxTranscodes),
+		jobs: map[string]*job{}, pairs: map[string]*pairing{}, pairFails: map[string]*pairFail{}}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
