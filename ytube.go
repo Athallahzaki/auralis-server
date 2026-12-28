@@ -34,6 +34,117 @@ func textOf(v any) string {
 
 func isRadioID(id string) bool { return strings.HasPrefix(id, "RD") || strings.HasPrefix(id, "VLRD") }
 
+// inferSeedVideoID extracts the 11-char seed video ID from standard "RD<videoId>" mix IDs.
+func inferSeedVideoID(playlistID string) string {
+	pl := strings.TrimPrefix(playlistID, "VL")
+	if strings.HasPrefix(pl, "RD") && len(pl) == 13 && videoIDRe.MatchString(pl[2:]) {
+		return pl[2:]
+	}
+	return ""
+}
+
+func findWatchVideoID(v any) string {
+	switch t := v.(type) {
+	case map[string]any:
+		if we, ok := t["watchEndpoint"].(map[string]any); ok {
+			if vid := str(we["videoId"]); videoIDRe.MatchString(vid) {
+				return vid
+			}
+		}
+		for _, k := range sortedKeys(t) {
+			if vid := findWatchVideoID(t[k]); vid != "" {
+				return vid
+			}
+		}
+	case []any:
+		for _, c := range t {
+			if vid := findWatchVideoID(c); vid != "" {
+				return vid
+			}
+		}
+	}
+	return ""
+}
+
+func findContinuation(v any) string {
+	switch t := v.(type) {
+	case map[string]any:
+		for _, key := range []string{"nextRadioContinuationData", "nextContinuationData", "automixPreviewVideoRenderer"} {
+			if m, ok := t[key].(map[string]any); ok {
+				if tok := str(m["continuation"]); tok != "" {
+					return tok
+				}
+			}
+		}
+		if cc, ok := t["continuationCommand"].(map[string]any); ok {
+			if tok := str(cc["token"]); tok != "" {
+				return tok
+			}
+		}
+		for _, k := range sortedKeys(t) {
+			if tok := findContinuation(t[k]); tok != "" {
+				return tok
+			}
+		}
+	case []any:
+		for _, c := range t {
+			if tok := findContinuation(c); tok != "" {
+				return tok
+			}
+		}
+	}
+	return ""
+}
+
+func parseAccountInfo(res map[string]any) *AccountInfo {
+	var name, handle, email, channelID string
+	var walk func(v any)
+	walk = func(v any) {
+		switch t := v.(type) {
+		case map[string]any:
+			if hdr, ok := t["activeAccountHeaderRenderer"].(map[string]any); ok {
+				if n := strings.TrimSpace(textOf(hdr["accountName"])); n != "" && name == "" {
+					name = n
+				}
+				if h := strings.TrimSpace(textOf(hdr["channelHandle"])); h != "" && handle == "" {
+					handle = h
+				}
+				if e := strings.TrimSpace(textOf(hdr["email"])); e != "" && email == "" {
+					email = e
+				}
+			}
+			if be, ok := t["browseEndpoint"].(map[string]any); ok {
+				if bid := str(be["browseId"]); strings.HasPrefix(bid, "UC") && len(bid) >= 16 && channelID == "" {
+					channelID = bid
+				}
+			}
+			for _, k := range sortedKeys(t) {
+				walk(t[k])
+			}
+		case []any:
+			for _, c := range t {
+				walk(c)
+			}
+		}
+	}
+	walk(res)
+
+	var gid string
+	switch {
+	case channelID != "":
+		gid = "ytc:" + channelID
+	case handle != "":
+		gid = "yth:" + strings.ToLower(handle)
+	case email != "":
+		gid = "yte:" + strings.ToLower(email)
+	case name != "":
+		gid = "ytn:" + strings.ToLower(name)
+	default:
+		return nil
+	}
+	return &AccountInfo{GoogleID: gid, DisplayName: name, Handle: handle}
+}
+
 func dedupe(items []Item) []Item {
 	seen := map[string]bool{}
 	var out []Item
@@ -150,10 +261,15 @@ func ytPlaylistItem(r map[string]any) *Item {
 		return nil
 	}
 	t := "playlist"
+	seed := ""
 	if isRadioID(id) {
 		t = "mix"
+		seed = findWatchVideoID(r)
+		if seed == "" {
+			seed = inferSeedVideoID(id)
+		}
 	}
-	return &Item{Type: t, ID: id, Title: textOf(r["title"]), Subtitle: textOf(r["shortBylineText"]), Thumb: findThumb(r)}
+	return &Item{Type: t, ID: id, SeedVideoID: seed, Title: textOf(r["title"]), Subtitle: textOf(r["shortBylineText"]), Thumb: findThumb(r)}
 }
 
 func ytChannel(r map[string]any) *Item {
@@ -234,6 +350,10 @@ func (c *ytCollected) addLockup(r map[string]any) {
 		it.Type = "playlist"
 		if isRadioID(id) {
 			it.Type = "mix"
+			it.SeedVideoID = findWatchVideoID(r)
+			if it.SeedVideoID == "" {
+				it.SeedVideoID = inferSeedVideoID(id)
+			}
 			c.mixes = append(c.mixes, it)
 		} else {
 			c.playlists = append(c.playlists, it)

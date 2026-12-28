@@ -55,6 +55,23 @@ func hashToken(t string) string {
 
 func userFrom(r *http.Request) User { u, _ := r.Context().Value(ctxKey{}).(User); return u }
 
+func (s *Server) lookupTokenUser(tok string) (User, bool) {
+	if tok == "" {
+		return User{}, false
+	}
+	h := hashToken(tok)
+	var u User
+	err := s.db.QueryRow(`SELECT u.id, u.username, u.yt_cookie FROM sessions s
+		JOIN users u ON u.id = s.user_id WHERE s.token_hash=?`, h).Scan(&u.ID, &u.Name, &u.Cookie)
+	if err == nil {
+		return u, true
+	}
+	// Backwards compatibility with legacy single-token users table rows.
+	err = s.db.QueryRow(`SELECT id, username, yt_cookie FROM users WHERE token_hash=?`, h).
+		Scan(&u.ID, &u.Name, &u.Cookie)
+	return u, err == nil
+}
+
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -62,10 +79,8 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 			jsonErr(w, 401, "missing bearer token")
 			return
 		}
-		var u User
-		err := s.db.QueryRow(`SELECT id, username, yt_cookie FROM users WHERE token_hash=?`, hashToken(tok)).
-			Scan(&u.ID, &u.Name, &u.Cookie)
-		if err != nil {
+		u, ok := s.lookupTokenUser(tok)
+		if !ok {
 			jsonErr(w, 401, "invalid token")
 			return
 		}
@@ -79,35 +94,152 @@ func validCookie(c string) bool {
 
 // ---- auth ----
 
-func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
-	var in struct{ Username, Cookie string }
-	if !readJSON(w, r, &in) {
-		return
-	}
-	if s.cfg.RegKey != "" &&
-		subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Registration-Key")), []byte(s.cfg.RegKey)) != 1 {
-		jsonErr(w, 403, "bad registration key")
-		return
-	}
-	if !usernameRe.MatchString(in.Username) {
-		jsonErr(w, 400, "username must be 2-32 chars: letters, digits, _ . -")
-		return
-	}
-	if !validCookie(in.Cookie) {
-		jsonErr(w, 400, "cookie must be the full Cookie header from music.youtube.com (needs SAPISID)")
-		return
-	}
+func (s *Server) issueSession(userID int64) (string, error) {
 	b := make([]byte, 32)
 	rand.Read(b)
 	token := "ytm_" + hex.EncodeToString(b)
-	_, err := s.db.Exec(`INSERT INTO users(username, token_hash, yt_cookie, created_at) VALUES(?,?,?,?)`,
-		in.Username, hashToken(token), in.Cookie, time.Now().Unix())
+	_, err := s.db.Exec(`INSERT INTO sessions(token_hash, user_id, created_at) VALUES(?,?,?)`,
+		hashToken(token), userID, time.Now().Unix())
+	return token, err
+}
+
+func sanitizeUsername(candidates ...string) string {
+	for _, raw := range candidates {
+		raw = strings.TrimPrefix(strings.TrimSpace(raw), "@")
+		var sb strings.Builder
+		for _, r := range raw {
+			if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-' {
+				sb.WriteRune(r)
+			}
+		}
+		c := sb.String()
+		if len(c) > 26 {
+			c = c[:26]
+		}
+		if len(c) >= 2 {
+			return c
+		}
+	}
+	return "user_" + randHex(3)
+}
+
+func (s *Server) validRegKey(key string) bool {
+	return s.cfg.RegKey == "" || subtle.ConstantTimeCompare([]byte(key), []byte(s.cfg.RegKey)) == 1
+}
+
+// authenticateWithGoogle verifies the YouTube cookie, finds or creates the
+// matching Google-backed user, refreshes their stored cookie, and issues a new
+// session token. Returning users never trigger "username already exists".
+func (s *Server) authenticateWithGoogle(ctx context.Context, cookie, requestedUsername, regKey string) (token, username string, created bool, code int, errMsg string) {
+	if !validCookie(cookie) {
+		return "", "", false, 400, "cookie must be the full Cookie header from music.youtube.com (needs SAPISID)"
+	}
+	acc, err := s.ytm.Account(ctx, cookie)
 	if err != nil {
-		jsonErr(w, 409, "username already exists")
+		slog.Warn("google account verification failed", "err", err)
+		return "", "", false, 401, "could not verify Google account (cookie may be expired or signed out)"
+	}
+
+	// 1. Existing user matched by verified Google account ID.
+	var uid int64
+	var existingName string
+	err = s.db.QueryRow(`SELECT id, username FROM users WHERE google_id=?`, acc.GoogleID).Scan(&uid, &existingName)
+	if err == nil {
+		if _, err := s.db.Exec(`UPDATE users SET yt_cookie=? WHERE id=?`, cookie, uid); err != nil {
+			return "", "", false, 500, "db error"
+		}
+		tok, err := s.issueSession(uid)
+		if err != nil {
+			return "", "", false, 500, "db error"
+		}
+		slog.Info("user signed in via Google account", "user", existingName)
+		return tok, existingName, false, 200, ""
+	}
+
+	// 2. Legacy upgrade: if an existing user with the requested username has no
+	// google_id yet and the registration key (if configured) matches, link it.
+	if requestedUsername != "" && s.validRegKey(regKey) {
+		var legacyID int64
+		var legacyGID string
+		err := s.db.QueryRow(`SELECT id, COALESCE(google_id, '') FROM users WHERE username=?`, requestedUsername).Scan(&legacyID, &legacyGID)
+		if err == nil && legacyGID == "" {
+			if _, err := s.db.Exec(`UPDATE users SET google_id=?, yt_cookie=? WHERE id=?`, acc.GoogleID, cookie, legacyID); err != nil {
+				return "", "", false, 500, "db error"
+			}
+			tok, err := s.issueSession(legacyID)
+			if err != nil {
+				return "", "", false, 500, "db error"
+			}
+			slog.Info("linked legacy user to Google account", "user", requestedUsername)
+			return tok, requestedUsername, false, 200, ""
+		}
+	}
+
+	// 3. Brand new user: require registration key if configured.
+	if !s.validRegKey(regKey) {
+		return "", "", false, 403, "bad registration key"
+	}
+	base := ""
+	if usernameRe.MatchString(requestedUsername) {
+		base = requestedUsername
+	} else {
+		base = sanitizeUsername(acc.Handle, acc.DisplayName)
+	}
+	name := base
+	for attempt := 0; attempt < 5; attempt++ {
+		var one int
+		if s.db.QueryRow(`SELECT 1 FROM users WHERE username=?`, name).Scan(&one) != nil {
+			break
+		}
+		name = base
+		if len(name) > 25 {
+			name = name[:25]
+		}
+		name = name + "_" + randHex(3)
+	}
+
+	b := make([]byte, 32)
+	rand.Read(b)
+	tok := "ytm_" + hex.EncodeToString(b)
+	now := time.Now().Unix()
+	res, err := s.db.Exec(`INSERT INTO users(username, token_hash, yt_cookie, created_at, google_id) VALUES(?,?,?,?,?)`,
+		name, hashToken(tok), cookie, now, acc.GoogleID)
+	if err != nil {
+		return "", "", false, 500, "db error"
+	}
+	newID, _ := res.LastInsertId()
+	_, _ = s.db.Exec(`INSERT OR IGNORE INTO sessions(token_hash, user_id, created_at) VALUES(?,?,?)`, hashToken(tok), newID, now)
+	slog.Info("user registered via Google account", "user", name)
+	return tok, name, true, 201, ""
+}
+
+func (s *Server) handleGoogleAuth(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Username string `json:"username"`
+		Cookie   string `json:"cookie"`
+	}
+	if !readJSON(w, r, &in) {
 		return
 	}
-	slog.Info("user registered", "user", in.Username)
-	writeJSON(w, 201, map[string]string{"token": token})
+	tok, name, created, code, errMsg := s.authenticateWithGoogle(
+		r.Context(), in.Cookie, strings.TrimSpace(in.Username), r.Header.Get("X-Registration-Key"))
+	if errMsg != "" {
+		jsonErr(w, code, errMsg)
+		return
+	}
+	writeJSON(w, code, map[string]any{"token": tok, "username": name, "created": created})
+}
+
+func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+	s.handleGoogleAuth(w, r)
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if tok != "" {
+		_, _ = s.db.Exec(`DELETE FROM sessions WHERE token_hash=?`, hashToken(tok))
+	}
+	w.WriteHeader(204)
 }
 
 func (s *Server) handleUpdateCookie(w http.ResponseWriter, r *http.Request) {
@@ -149,8 +281,31 @@ func (s *Server) ytmHandler(f func(r *http.Request, u User) ([]Section, error)) 
 	}
 }
 
+var localeTokenRe = regexp.MustCompile(`^[A-Za-z0-9_-]{2,10}$`)
+
+func ytCtx(r *http.Request) context.Context {
+	hl := strings.TrimSpace(r.Header.Get("X-YT-HL"))
+	if hl == "" {
+		hl = strings.TrimSpace(r.URL.Query().Get("hl"))
+	}
+	gl := strings.TrimSpace(r.Header.Get("X-YT-GL"))
+	if gl == "" {
+		gl = strings.TrimSpace(r.URL.Query().Get("gl"))
+	}
+	if !localeTokenRe.MatchString(hl) {
+		hl = ""
+	}
+	if !localeTokenRe.MatchString(gl) {
+		gl = ""
+	}
+	if hl == "" && gl == "" {
+		return r.Context()
+	}
+	return withYTLocale(r.Context(), hl, strings.ToUpper(gl))
+}
+
 func (s *Server) handleHome(r *http.Request, u User) ([]Section, error) {
-	return s.ytm.Home(r.Context(), modeOf(r), u.Cookie)
+	return s.ytm.Home(ytCtx(r), modeOf(r), u.Cookie)
 }
 
 func (s *Server) handleSearch(r *http.Request, u User) ([]Section, error) {
@@ -159,20 +314,31 @@ func (s *Server) handleSearch(r *http.Request, u User) ([]Section, error) {
 		return nil, nil
 	}
 	f := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("filter")))
-	onlyPrimary := f == "songs" || f == "videos" || f == "1" || f == "true"
-	return s.ytm.Search(r.Context(), modeOf(r), u.Cookie, q, onlyPrimary)
+	onlyPrimary := f == "songs" || f == "videos" || f == "only" || f == "1" || f == "true"
+	return s.ytm.Search(ytCtx(r), modeOf(r), u.Cookie, q, onlyPrimary)
 }
 
 func (s *Server) handleLibrary(r *http.Request, u User) ([]Section, error) {
-	return s.ytm.LibraryPlaylists(r.Context(), modeOf(r), u.Cookie)
+	return s.ytm.LibraryPlaylists(ytCtx(r), modeOf(r), u.Cookie)
 }
 
-func (s *Server) handleYTPlaylist(r *http.Request, u User) ([]Section, error) {
+func (s *Server) handleYTPlaylistHTTP(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if !browseIDRe.MatchString(id) {
-		return nil, badRequestError("invalid playlist id")
+		jsonErr(w, 400, "invalid playlist id")
+		return
 	}
-	return s.ytm.Playlist(r.Context(), modeOf(r), u.Cookie, id)
+	seed := strings.TrimSpace(r.URL.Query().Get("videoId"))
+	if seed != "" && !videoIDRe.MatchString(seed) {
+		seed = ""
+	}
+	res, err := s.ytm.Playlist(ytCtx(r), modeOf(r), userFrom(r).Cookie, id, seed)
+	if err != nil {
+		slog.Error("youtube music request failed", "path", r.URL.Path, "err", err)
+		jsonErr(w, 502, "youtube music request failed (cookie may have expired)")
+		return
+	}
+	writeJSON(w, 200, res)
 }
 
 // ---- local playlists ----

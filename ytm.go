@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -41,18 +44,26 @@ type site struct{ origin, client, version, clientID string }
 
 func (m Mode) site() site {
 	if m == ModeYouTube {
-		return site{"https://www.youtube.com", "WEB", "2.20250101.00.00", "1"}
+		return site{"https://www.youtube.com", "WEB", "2.20260101.00.00", "1"}
 	}
-	return site{"https://music.youtube.com", "WEB_REMIX", "1.20250101.01.00", "67"}
+	return site{"https://music.youtube.com", "WEB_REMIX", "1.20260101.01.00", "67"}
+}
+
+type ytLocale struct{ hl, gl string }
+type localeCtxKey struct{}
+
+func withYTLocale(ctx context.Context, hl, gl string) context.Context {
+	return context.WithValue(ctx, localeCtxKey{}, ytLocale{hl: hl, gl: gl})
 }
 
 type Item struct {
-	Type     string `json:"type"` // song | album | artist | playlist | mix
-	ID       string `json:"id"`
-	Title    string `json:"title"`
-	Subtitle string `json:"subtitle,omitempty"`
-	Thumb    string `json:"thumbnail,omitempty"`
-	Duration int    `json:"duration,omitempty"` // seconds, 0 = unknown
+	Type        string `json:"type"` // song | album | artist | playlist | mix
+	ID          string `json:"id"`
+	SeedVideoID string `json:"seedVideoId,omitempty"`
+	Title       string `json:"title"`
+	Subtitle    string `json:"subtitle,omitempty"`
+	Thumb       string `json:"thumbnail,omitempty"`
+	Duration    int    `json:"duration,omitempty"` // seconds, 0 = unknown
 }
 
 type Section struct {
@@ -60,9 +71,42 @@ type Section struct {
 	Items []Item `json:"items"`
 }
 
-type YTM struct{ http *http.Client }
+type QueueResult struct {
+	Sections     []Section `json:"sections"`
+	Continuation string    `json:"continuation,omitempty"`
+}
 
-func NewYTM() *YTM { return &YTM{http: &http.Client{Timeout: 20 * time.Second}} }
+type AccountInfo struct {
+	GoogleID    string
+	DisplayName string
+	Handle      string
+}
+
+type YTM struct {
+	http      *http.Client
+	defaultHL string
+	defaultGL string
+	pageID    string
+
+	visMu   sync.RWMutex
+	visitor map[string]string
+}
+
+func NewYTM(hl, gl, pageID string) *YTM {
+	if hl == "" {
+		hl = "en"
+	}
+	if gl == "" {
+		gl = "US"
+	}
+	return &YTM{
+		http:      &http.Client{Timeout: 20 * time.Second},
+		defaultHL: hl,
+		defaultGL: gl,
+		pageID:    pageID,
+		visitor:   map[string]string{},
+	}
+}
 
 func cookieValue(cookie, name string) string {
 	for _, part := range strings.Split(cookie, ";") {
@@ -81,22 +125,71 @@ func sapisid(cookie string) string {
 	return cookieValue(cookie, "SAPISID")
 }
 
+func sapisidHash(scheme string, ts int64, sid, origin string) string {
+	sum := sha1.Sum([]byte(fmt.Sprintf("%d %s %s", ts, sid, origin)))
+	return fmt.Sprintf("%s %d_%x", scheme, ts, sum)
+}
+
 func authHeader(cookie, origin string) (string, error) {
 	sid := sapisid(cookie)
 	if sid == "" {
 		return "", fmt.Errorf("cookie has no SAPISID / __Secure-3PAPISID")
 	}
 	ts := time.Now().Unix()
-	sum := sha1.Sum([]byte(fmt.Sprintf("%d %s %s", ts, sid, origin)))
-	return fmt.Sprintf("SAPISIDHASH %d_%x", ts, sum), nil
+	parts := []string{sapisidHash("SAPISIDHASH", ts, sid, origin)}
+	if p1 := cookieValue(cookie, "__Secure-1PAPISID"); p1 != "" {
+		parts = append(parts, sapisidHash("SAPISID1PHASH", ts, p1, origin))
+	}
+	if p3 := cookieValue(cookie, "__Secure-3PAPISID"); p3 != "" {
+		parts = append(parts, sapisidHash("SAPISID3PHASH", ts, p3, origin))
+	}
+	return strings.Join(parts, " "), nil
+}
+
+func (y *YTM) visitorKey(mode Mode, cookie string) string {
+	sum := sha256.Sum256([]byte(string(mode) + ":" + sapisid(cookie)))
+	return hex.EncodeToString(sum[:8])
+}
+
+func (y *YTM) getVisitor(key string) string {
+	y.visMu.RLock()
+	defer y.visMu.RUnlock()
+	return y.visitor[key]
+}
+
+func (y *YTM) setVisitor(key, v string) {
+	if v == "" {
+		return
+	}
+	y.visMu.Lock()
+	defer y.visMu.Unlock()
+	if len(y.visitor) > 512 {
+		y.visitor = map[string]string{}
+	}
+	y.visitor[key] = v
 }
 
 func (y *YTM) call(ctx context.Context, mode Mode, cookie, endpoint string, extra map[string]any) (map[string]any, error) {
 	st := mode.site()
+	hl, gl := y.defaultHL, y.defaultGL
+	if loc, ok := ctx.Value(localeCtxKey{}).(ytLocale); ok {
+		if loc.hl != "" {
+			hl = loc.hl
+		}
+		if loc.gl != "" {
+			gl = loc.gl
+		}
+	}
+	vKey := y.visitorKey(mode, cookie)
+	vis := y.getVisitor(vKey)
+	clientCtx := map[string]any{
+		"clientName": st.client, "clientVersion": st.version, "hl": hl, "gl": gl,
+	}
+	if vis != "" {
+		clientCtx["visitorData"] = vis
+	}
 	body := map[string]any{
-		"context": map[string]any{"client": map[string]any{
-			"clientName": st.client, "clientVersion": st.version, "hl": "en", "gl": "US",
-		}},
+		"context": map[string]any{"client": clientCtx},
 	}
 	for k, v := range extra {
 		body[k] = v
@@ -120,6 +213,12 @@ func (y *YTM) call(ctx context.Context, mode Mode, cookie, endpoint string, extr
 	req.Header.Set("X-Goog-AuthUser", "0")
 	req.Header.Set("X-YouTube-Client-Name", st.clientID)
 	req.Header.Set("X-YouTube-Client-Version", st.version)
+	if vis != "" {
+		req.Header.Set("X-Goog-Visitor-Id", vis)
+	}
+	if y.pageID != "" {
+		req.Header.Set("X-Goog-PageId", y.pageID)
+	}
 	resp, err := y.http.Do(req)
 	if err != nil {
 		return nil, err
@@ -132,6 +231,9 @@ func (y *YTM) call(ctx context.Context, mode Mode, cookie, endpoint string, extr
 	var out map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, err
+	}
+	if vd := str(dig(out, "responseContext", "visitorData")); vd != "" {
+		y.setVisitor(vKey, vd)
 	}
 	return out, nil
 }
@@ -171,14 +273,19 @@ func (y *YTM) LibraryPlaylists(ctx context.Context, mode Mode, cookie string) ([
 
 // Playlist opens a playlist/album/channel. Mixes (RD...) are "radio" playlists
 // and only exist through the `next` endpoint, so they are routed to Queue.
-func (y *YTM) Playlist(ctx context.Context, mode Mode, cookie, id string) ([]Section, error) {
+func (y *YTM) Playlist(ctx context.Context, mode Mode, cookie, id, seedVideoID string) (QueueResult, error) {
 	if isRadioID(id) {
-		return y.Queue(ctx, mode, cookie, "", strings.TrimPrefix(id, "VL"))
+		pl := strings.TrimPrefix(id, "VL")
+		if seedVideoID == "" {
+			seedVideoID = inferSeedVideoID(pl)
+		}
+		return y.Queue(ctx, mode, cookie, seedVideoID, pl, "")
 	}
 	if !strings.HasPrefix(id, "VL") && !strings.HasPrefix(id, "MPRE") && !strings.HasPrefix(id, "UC") {
 		id = "VL" + id
 	}
-	return y.browse(ctx, mode, cookie, id, "Tracks", false)
+	secs, err := y.browse(ctx, mode, cookie, id, "Tracks", false)
+	return QueueResult{Sections: secs}, err
 }
 
 func (y *YTM) Search(ctx context.Context, mode Mode, cookie, q string, onlyPrimary bool) ([]Section, error) {
@@ -197,21 +304,25 @@ func (y *YTM) Search(ctx context.Context, mode Mode, cookie, q string, onlyPrima
 	return y.parse(mode, res, "Videos", false), nil
 }
 
-// Queue returns the "up next" list for a video (auto-mix/radio) or for a
-// playlist/mix id. Same shape in both modes.
-func (y *YTM) Queue(ctx context.Context, mode Mode, cookie, videoID, playlistID string) ([]Section, error) {
+// Queue returns the "up next" list (plus optional continuation token) for a
+// video (auto-mix/radio), playlist/mix id, or continuation token.
+func (y *YTM) Queue(ctx context.Context, mode Mode, cookie, videoID, playlistID, continuation string) (QueueResult, error) {
 	extra := map[string]any{}
-	if videoID != "" {
-		extra["videoId"] = videoID
-	}
-	switch {
-	case playlistID != "":
-		extra["playlistId"] = playlistID
-	case mode == ModeYouTube:
-		extra["playlistId"] = "RD" + videoID
-	default:
-		extra["playlistId"] = "RDAMVM" + videoID
-		extra["params"] = "wAEB"
+	if continuation != "" {
+		extra["continuation"] = continuation
+	} else {
+		if videoID != "" {
+			extra["videoId"] = videoID
+		}
+		switch {
+		case playlistID != "":
+			extra["playlistId"] = playlistID
+		case mode == ModeYouTube:
+			extra["playlistId"] = "RD" + videoID
+		default:
+			extra["playlistId"] = "RDAMVM" + videoID
+			extra["params"] = "wAEB"
+		}
 	}
 	if mode == ModeMusic {
 		extra["enablePersistentPlaylistPanel"] = true
@@ -220,15 +331,33 @@ func (y *YTM) Queue(ctx context.Context, mode Mode, cookie, videoID, playlistID 
 	}
 	res, err := y.call(ctx, mode, cookie, "next", extra)
 	if err != nil {
-		return nil, err
+		return QueueResult{}, err
 	}
 	var items []Item
 	collectPanel(res, &items)
 	items = dedupe(items)
+	cont := findContinuation(res)
 	if len(items) == 0 {
-		return nil, nil
+		return QueueResult{Continuation: cont}, nil
 	}
-	return []Section{{Title: "Up next", Items: items}}, nil
+	return QueueResult{Sections: []Section{{Title: "Up next", Items: items}}, Continuation: cont}, nil
+}
+
+// Account queries InnerTube account_menu to verify the cookie and derive a
+// stable identifier for the signed-in Google/YouTube account.
+func (y *YTM) Account(ctx context.Context, cookie string) (*AccountInfo, error) {
+	res, err := y.call(ctx, ModeMusic, cookie, "account/account_menu", map[string]any{"deviceTheme": "DEVICE_THEME_SUPPORTED"})
+	if err != nil {
+		res, err = y.call(ctx, ModeYouTube, cookie, "account/account_menu", map[string]any{"deviceTheme": "DEVICE_THEME_SUPPORTED"})
+		if err != nil {
+			return nil, err
+		}
+	}
+	info := parseAccountInfo(res)
+	if info == nil || info.GoogleID == "" {
+		return nil, fmt.Errorf("cookie is not signed into a Google/YouTube account")
+	}
+	return info, nil
 }
 
 // CreatePlaylist creates a real playlist on the user's YouTube account.

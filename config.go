@@ -21,6 +21,9 @@ type Config struct {
 	YtDlp         string
 	FFmpeg        string
 	ExtraArgs     []string
+	YTHL          string
+	YTGL          string
+	YTPageID      string
 }
 
 func env(k, d string) string {
@@ -60,5 +63,8 @@ func LoadConfig() Config {
 		YtDlp:         env("YTDLP_PATH", "yt-dlp"),
 		FFmpeg:        env("FFMPEG_PATH", "ffmpeg"),
 		ExtraArgs:     strings.Fields(os.Getenv("YTDLP_EXTRA_ARGS")),
+		YTHL:          env("YT_HL", "en"),
+		YTGL:          env("YT_GL", "US"),
+		YTPageID:      env("YT_PAGE_ID", ""),
 	}
 }

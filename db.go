@@ -10,7 +10,11 @@ import (
 const schema = `
 CREATE TABLE IF NOT EXISTS users(
   id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, token_hash TEXT UNIQUE NOT NULL,
-  yt_cookie TEXT NOT NULL, created_at INTEGER NOT NULL);
+  yt_cookie TEXT NOT NULL, created_at INTEGER NOT NULL, google_id TEXT);
+CREATE TABLE IF NOT EXISTS sessions(
+  token_hash TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS playlists(
   id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   name TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -45,6 +49,12 @@ func openDB(path string) (*sql.DB, error) {
 	// concurrent deferred-transaction read-to-write upgrades.
 	db.SetMaxOpenConns(1)
 	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, err
+	}
+	// Safe migration for existing databases created before google_id was added.
+	_, _ = db.Exec(`ALTER TABLE users ADD COLUMN google_id TEXT`)
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_id ON users(google_id) WHERE google_id IS NOT NULL AND google_id != ''`); err != nil {
 		db.Close()
 		return nil, err
 	}

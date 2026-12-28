@@ -84,7 +84,7 @@ func main() {
 	if maxTranscodes < 1 {
 		maxTranscodes = 1
 	}
-	s := &Server{cfg: cfg, db: db, ytm: NewYTM(), sem: make(chan struct{}, maxTranscodes),
+	s := &Server{cfg: cfg, db: db, ytm: NewYTM(cfg.YTHL, cfg.YTGL, cfg.YTPageID), sem: make(chan struct{}, maxTranscodes),
 		jobs: map[string]*job{}, pairs: map[string]*pairing{}, pairFails: map[string]*pairFail{}}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -94,18 +94,20 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
 	mux.HandleFunc("POST /api/v1/auth/register", s.handleRegister)
+	mux.HandleFunc("POST /api/v1/auth/google", s.handleGoogleAuth)
+	mux.HandleFunc("POST /api/v1/auth/logout", s.auth(s.handleLogout))
 	mux.HandleFunc("PUT /api/v1/auth/cookie", s.auth(s.handleUpdateCookie))
 
 	mux.HandleFunc("GET /api/v1/home", s.auth(s.ytmHandler(s.handleHome)))
 	mux.HandleFunc("GET /api/v1/search", s.auth(s.ytmHandler(s.handleSearch)))
 	mux.HandleFunc("GET /api/v1/library/playlists", s.auth(s.ytmHandler(s.handleLibrary)))
-	mux.HandleFunc("GET /api/v1/ytplaylist/{id}", s.auth(s.ytmHandler(s.handleYTPlaylist)))
+	mux.HandleFunc("GET /api/v1/ytplaylist/{id}", s.auth(s.handleYTPlaylistHTTP))
 
 	mux.HandleFunc("GET /api/v1/stream/{id}", s.auth(s.handleStream))
 	mux.HandleFunc("GET /api/v1/download/{id}", s.auth(s.handleDownload))
 	mux.HandleFunc("POST /api/v1/prepare/{id}", s.auth(s.handlePrepare))
 	mux.HandleFunc("POST /api/v1/played/{id}", s.auth(s.handlePlayed))
-	mux.HandleFunc("GET /api/v1/queue", s.auth(s.ytmHandler(s.handleQueue)))
+	mux.HandleFunc("GET /api/v1/queue", s.auth(s.handleQueueHTTP))
 	mux.HandleFunc("PUT /api/v1/playlists/{id}/order", s.auth(s.setOrder))
 	mux.HandleFunc("POST /api/v1/ytplaylists", s.auth(s.handleCreateYT))
 

@@ -208,13 +208,20 @@ func (s *Server) handlePlayed(w http.ResponseWriter, r *http.Request) {
 
 // ---------------------------------------------------------------- queue / playlists
 
-func (s *Server) handleQueue(r *http.Request, u User) ([]Section, error) {
+func (s *Server) handleQueueHTTP(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	vid, pl := q.Get("videoId"), q.Get("playlistId")
-	if (vid == "" && pl == "") || (vid != "" && !videoIDRe.MatchString(vid)) || (pl != "" && !browseIDRe.MatchString(pl)) {
-		return nil, badRequestError("videoId or playlistId required")
+	vid, pl, cont := q.Get("videoId"), q.Get("playlistId"), strings.TrimSpace(q.Get("continuation"))
+	if cont == "" && ((vid == "" && pl == "") || (vid != "" && !videoIDRe.MatchString(vid)) || (pl != "" && !browseIDRe.MatchString(pl))) {
+		jsonErr(w, 400, "videoId, playlistId, or continuation required")
+		return
 	}
-	return s.ytm.Queue(r.Context(), modeOf(r), u.Cookie, vid, pl)
+	res, err := s.ytm.Queue(ytCtx(r), modeOf(r), userFrom(r).Cookie, vid, pl, cont)
+	if err != nil {
+		slog.Error("youtube queue request failed", "path", r.URL.Path, "err", err)
+		jsonErr(w, 502, "youtube music request failed (cookie may have expired)")
+		return
+	}
+	writeJSON(w, 200, res)
 }
 
 func (s *Server) setOrder(w http.ResponseWriter, r *http.Request) {
@@ -293,9 +300,9 @@ func (s *Server) handleCreateYT(w http.ResponseWriter, r *http.Request) {
 // cookie + code. Phone polls /api/v1/pair/status and receives its token.
 
 type pairing struct {
-	username, secret, cookie string
-	reauthUser               int64
-	created                  time.Time
+	username, secret, cookie, regKey string
+	reauthUser                       int64
+	created                          time.Time
 }
 
 type pairFail struct {
@@ -325,46 +332,26 @@ func (s *Server) pairCleanup() { // caller holds pairMu
 
 func (s *Server) tokenUser(r *http.Request) (User, bool) {
 	tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if tok == "" {
-		return User{}, false
-	}
-	var u User
-	err := s.db.QueryRow(`SELECT id, username, yt_cookie FROM users WHERE token_hash=?`, hashToken(tok)).Scan(&u.ID, &u.Name, &u.Cookie)
-	return u, err == nil
-}
-
-func (s *Server) createUser(username, cookie string) (string, error) {
-	token := "ytm_" + randHex(32)
-	_, err := s.db.Exec(`INSERT INTO users(username, token_hash, yt_cookie, created_at) VALUES(?,?,?,?)`,
-		username, hashToken(token), cookie, time.Now().Unix())
-	return token, err
+	return s.lookupTokenUser(tok)
 }
 
 func (s *Server) handlePairStart(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Username string `json:"username"`
 	}
-	if !readJSON(w, r, &in) {
-		return
+	if r.ContentLength != 0 {
+		if !readJSON(w, r, &in) {
+			return
+		}
 	}
+	in.Username = strings.TrimSpace(in.Username)
+	regKey := r.Header.Get("X-Registration-Key")
 	var reauth int64
 	if u, ok := s.tokenUser(r); ok {
 		reauth, in.Username = u.ID, u.Name
-	} else {
-		if s.cfg.RegKey != "" &&
-			subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Registration-Key")), []byte(s.cfg.RegKey)) != 1 {
-			jsonErr(w, 403, "bad registration key")
-			return
-		}
-		if !usernameRe.MatchString(in.Username) {
-			jsonErr(w, 400, "username must be 2-32 chars: letters, digits, _ . -")
-			return
-		}
-		var one int
-		if s.db.QueryRow(`SELECT 1 FROM users WHERE username=?`, in.Username).Scan(&one) == nil {
-			jsonErr(w, 409, "username already exists")
-			return
-		}
+	} else if in.Username != "" && !usernameRe.MatchString(in.Username) {
+		jsonErr(w, 400, "username must be 2-32 chars: letters, digits, _ . -")
+		return
 	}
 	s.pairMu.Lock()
 	defer s.pairMu.Unlock()
@@ -382,7 +369,7 @@ func (s *Server) handlePairStart(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	secret := randHex(16)
-	s.pairs[code] = &pairing{username: in.Username, secret: secret, reauthUser: reauth, created: time.Now()}
+	s.pairs[code] = &pairing{username: in.Username, secret: secret, regKey: regKey, reauthUser: reauth, created: time.Now()}
 	scheme := "http"
 	if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
 		scheme = "https"
@@ -462,13 +449,13 @@ func (s *Server) handlePairStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]string{"status": "done"})
 		return
 	}
-	token, err := s.createUser(p.username, p.cookie)
-	if err != nil {
-		jsonErr(w, 409, "username already exists")
+	token, name, _, codeHTTP, errMsg := s.authenticateWithGoogle(r.Context(), p.cookie, p.username, p.regKey)
+	if errMsg != "" {
+		jsonErr(w, codeHTTP, errMsg)
 		return
 	}
-	slog.Info("user registered via pairing", "user", p.username)
-	writeJSON(w, 200, map[string]string{"status": "done", "token": token})
+	slog.Info("user authenticated via pairing", "user", name)
+	writeJSON(w, 200, map[string]string{"status": "done", "token": token, "username": name})
 }
 
 const pairPage = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
