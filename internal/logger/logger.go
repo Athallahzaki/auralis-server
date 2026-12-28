@@ -1,13 +1,17 @@
-package main
+package logger
 
 import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
+
+	"auralisserver/internal/config"
 )
 
 // rollingWriter is a minimal size-based rotating log file.
@@ -101,7 +105,7 @@ func (m multiHandler) WithGroup(n string) slog.Handler {
 	return out
 }
 
-func setupLogging(cfg Config) *slog.Logger {
+func Setup(cfg config.Config) *slog.Logger {
 	var lvl slog.Level
 	switch strings.ToLower(cfg.LogLevel) {
 	case "debug":
@@ -123,4 +127,27 @@ func setupLogging(cfg Config) *slog.Logger {
 		}
 	}
 	return slog.New(handlers)
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	code int
+}
+
+func (s *statusWriter) WriteHeader(c int) { s.code = c; s.ResponseWriter.WriteHeader(c) }
+func (s *statusWriter) Flush() {
+	if f, ok := s.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+func (s *statusWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
+func RequestMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sw := &statusWriter{ResponseWriter: w, code: 200}
+		start := time.Now()
+		next.ServeHTTP(sw, r)
+		slog.Info("request", "method", r.Method, "path", r.URL.Path, "status", sw.code,
+			"dur", time.Since(start).Round(time.Millisecond), "remote", r.RemoteAddr)
+	})
 }

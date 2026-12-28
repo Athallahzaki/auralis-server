@@ -1,4 +1,4 @@
-package main
+package store
 
 import (
 	"database/sql"
@@ -38,7 +38,11 @@ CREATE TABLE IF NOT EXISTS stream_counts(
   video_id TEXT PRIMARY KEY, full_streams INTEGER NOT NULL DEFAULT 0);
 `
 
-func openDB(path string) (*sql.DB, error) {
+type Store struct {
+	DB *sql.DB
+}
+
+func Open(path string) (*Store, error) {
 	// WAL is set via pragma in the DSN so it applies to every pooled connection.
 	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)", path)
 	db, err := sql.Open("sqlite", dsn)
@@ -58,5 +62,9 @@ func openDB(path string) (*sql.DB, error) {
 		db.Close()
 		return nil, err
 	}
-	return db, nil
+	return &Store{DB: db}, nil
+}
+
+func (s *Store) Close() error {
+	return s.DB.Close()
 }

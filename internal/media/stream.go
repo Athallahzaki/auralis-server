@@ -1,4 +1,4 @@
-package main
+package media
 
 import (
 	"bufio"
@@ -10,14 +10,10 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
 )
-
-var videoIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
 
 type limitedBuf struct {
 	mu sync.Mutex
@@ -46,19 +42,19 @@ type pipeline struct {
 	wait   func() error
 }
 
-func (s *Server) startPipeline(ctx context.Context, id string) (*pipeline, error) {
+func (m *Manager) startPipeline(ctx context.Context, id string) (*pipeline, error) {
 	select {
-	case s.sem <- struct{}{}:
+	case m.sem <- struct{}{}:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 	var once sync.Once
-	release := func() { once.Do(func() { <-s.sem }) }
+	release := func() { once.Do(func() { <-m.sem }) }
 
 	cctx, cancel := context.WithCancel(ctx)
 	fail := func(err error) (*pipeline, error) { cancel(); release(); return nil, err }
 
-	args := append([]string{}, s.cfg.ExtraArgs...)
+	args := append([]string{}, m.cfg.ExtraArgs...)
 	args = append(args, "-f", "bestaudio/best", "--no-playlist", "--no-warnings", "-q", "-o", "-",
 		"https://music.youtube.com/watch?v="+id)
 	pr, pw, err := os.Pipe()
@@ -66,14 +62,14 @@ func (s *Server) startPipeline(ctx context.Context, id string) (*pipeline, error
 		return fail(err)
 	}
 
-	dl := exec.CommandContext(cctx, s.cfg.YtDlp, args...)
+	dl := exec.CommandContext(cctx, m.cfg.YtDlp, args...)
 	dlErr := &limitedBuf{}
 	dl.Stderr = dlErr
 	dl.Stdout = pw
 
-	ff := exec.CommandContext(cctx, s.cfg.FFmpeg, "-hide_banner", "-loglevel", "error",
+	ff := exec.CommandContext(cctx, m.cfg.FFmpeg, "-hide_banner", "-loglevel", "error",
 		"-i", "pipe:0", "-vn", "-map", "0:a:0", "-c:a", "libopus",
-		"-b:a", s.cfg.Bitrate, "-vbr", "on", "-f", "ogg", "pipe:1")
+		"-b:a", m.cfg.Bitrate, "-vbr", "on", "-f", "ogg", "pipe:1")
 	ffErr := &limitedBuf{}
 	ff.Stderr = ffErr
 	ff.Stdin = pr
@@ -89,7 +85,6 @@ func (s *Server) startPipeline(ctx context.Context, id string) (*pipeline, error
 		pw.Close()
 		return fail(fmt.Errorf("start yt-dlp: %w", err))
 	}
-	// Close parent's write end so ffmpeg sees EOF when yt-dlp exits.
 	pw.Close()
 	if err := ff.Start(); err != nil {
 		pr.Close()
@@ -98,7 +93,6 @@ func (s *Server) startPipeline(ctx context.Context, id string) (*pipeline, error
 		release()
 		return nil, fmt.Errorf("start ffmpeg: %w", err)
 	}
-	// Close parent's read end so yt-dlp receives EPIPE if ffmpeg exits early.
 	pr.Close()
 
 	p := &pipeline{out: bufio.NewReaderSize(ffOut, 64<<10), cancel: cancel}
@@ -119,13 +113,116 @@ func (s *Server) startPipeline(ctx context.Context, id string) (*pipeline, error
 		return nil
 	}
 
-	// Make sure we actually get audio before committing to a 200 response.
 	if _, err := p.out.Peek(1); err != nil {
 		cancel()
 		werr := p.wait()
 		return nil, fmt.Errorf("no audio produced: %v", werr)
 	}
 	return p, nil
+}
+
+// EnsureFile returns a complete Opus file for the track (cached, warm or freshly
+// transcoded). Concurrent callers share one transcode.
+func (m *Manager) EnsureFile(ctx context.Context, id string) (string, error) {
+	if p, ok := m.CachedPath(id); ok {
+		return p, nil
+	}
+	warm := m.WarmPath(id)
+	if st, err := os.Stat(warm); err == nil && st.Size() > 0 {
+		now := time.Now()
+		os.Chtimes(warm, now, now)
+		return warm, nil
+	}
+	m.jobsMu.Lock()
+	j, running := m.jobs[id]
+	if !running {
+		j = &job{done: make(chan struct{})}
+		m.jobs[id] = j
+		go m.runJob(id, warm, j)
+	}
+	m.jobsMu.Unlock()
+	select {
+	case <-j.done:
+		return j.path, j.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func (m *Manager) runJob(id, dst string, j *job) {
+	defer func() {
+		close(j.done)
+		m.jobsMu.Lock()
+		delete(m.jobs, id)
+		m.jobsMu.Unlock()
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	start := time.Now()
+	p, err := m.startPipeline(ctx, id)
+	if err != nil {
+		j.err = err
+		return
+	}
+	tmp, err := os.CreateTemp(m.tmpDir(), id+"-*.part")
+	if err != nil {
+		p.cancel()
+		p.wait()
+		j.err = err
+		return
+	}
+	_, cerr := io.Copy(tmp, p.out)
+	if cerr != nil {
+		p.cancel()
+	}
+	werr := p.wait()
+	tmp.Close()
+	if cerr != nil || werr != nil {
+		os.Remove(tmp.Name())
+		j.err = fmt.Errorf("transcode failed: copy=%v wait=%v", cerr, werr)
+		return
+	}
+	if err := os.Rename(tmp.Name(), dst); err != nil {
+		os.Remove(tmp.Name())
+		j.err = err
+		return
+	}
+	j.path = dst
+	slog.Info("transcoded", "id", id, "dur", time.Since(start).Round(time.Millisecond))
+}
+
+func (m *Manager) ServeFile(w http.ResponseWriter, r *http.Request, id string, download bool, writeErr func(http.ResponseWriter, int, string)) {
+	var f *os.File
+	for attempt := 0; attempt < 2; attempt++ {
+		path, err := m.EnsureFile(r.Context(), id)
+		if err != nil {
+			slog.Error("could not prepare audio", "id", id, "err", err)
+			writeErr(w, 502, "could not fetch audio")
+			return
+		}
+		f, err = os.Open(path)
+		if err == nil {
+			break
+		}
+		if !os.IsNotExist(err) || attempt == 1 {
+			writeErr(w, 500, "file error")
+			return
+		}
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		writeErr(w, 500, "file error")
+		return
+	}
+	if rg := r.Header.Get("Range"); rg == "" || strings.HasPrefix(rg, "bytes=0-") {
+		m.TouchAccess(id)
+	}
+	if download {
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.opus"`, id))
+	}
+	w.Header().Set("Content-Type", "audio/ogg")
+	http.ServeContent(w, r, id+".opus", st.ModTime(), f)
 }
 
 type flushWriter struct {
@@ -141,7 +238,6 @@ func (fw flushWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// softWriter never fails the stream if the side copy (temp file) breaks.
 type softWriter struct {
 	f   *os.File
 	bad bool
@@ -157,34 +253,27 @@ func (sw *softWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (s *Server) tmpDir() string { return filepath.Join(s.cfg.CacheDir, "tmp") }
-
-func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if !videoIDRe.MatchString(id) {
-		jsonErr(w, 400, "invalid video id")
-		return
-	}
+func (m *Manager) ServeLive(w http.ResponseWriter, r *http.Request, id string, writeErr func(http.ResponseWriter, int, string)) {
 	w.Header().Set("Content-Type", "audio/ogg")
-	if p, ok := s.cachedPath(id); ok {
-		s.touchTrack(id)
+	if p, ok := m.CachedPath(id); ok {
+		m.touchTrack(id)
 		slog.Debug("serving from cache", "id", id)
-		http.ServeFile(w, r, p) // supports Range requests for seeking
+		http.ServeFile(w, r, p)
 		return
 	}
 
 	start := time.Now()
-	p, err := s.startPipeline(r.Context(), id)
+	p, err := m.startPipeline(r.Context(), id)
 	if err != nil {
 		slog.Error("pipeline failed", "id", id, "err", err)
-		jsonErr(w, 502, "could not fetch audio")
+		writeErr(w, 502, "could not fetch audio")
 		return
 	}
 	defer p.cancel()
 
 	var dst io.Writer
 	var soft *softWriter
-	tmp, terr := os.CreateTemp(s.tmpDir(), id+"-*.part")
+	tmp, terr := os.CreateTemp(m.tmpDir(), id+"-*.part")
 	fl, _ := w.(http.Flusher)
 	if terr == nil {
 		soft = &softWriter{f: tmp}
@@ -194,7 +283,7 @@ func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK) // no Content-Length -> chunked transfer encoding
+	w.WriteHeader(http.StatusOK)
 	n, cerr := io.Copy(dst, p.out)
 	if cerr != nil {
 		p.cancel()
@@ -206,7 +295,7 @@ func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
 	if tmp != nil {
 		tmp.Close()
 		if ok && !soft.bad {
-			s.recordFullStream(id, tmp.Name())
+			m.recordFullStream(id, tmp.Name())
 		} else {
 			os.Remove(tmp.Name())
 		}

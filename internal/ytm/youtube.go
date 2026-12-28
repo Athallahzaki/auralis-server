@@ -1,4 +1,4 @@
-package main
+package ytm
 
 import (
 	"regexp"
@@ -37,7 +37,7 @@ func isRadioID(id string) bool { return strings.HasPrefix(id, "RD") || strings.H
 // inferSeedVideoID extracts the 11-char seed video ID from standard "RD<videoId>" mix IDs.
 func inferSeedVideoID(playlistID string) string {
 	pl := strings.TrimPrefix(playlistID, "VL")
-	if strings.HasPrefix(pl, "RD") && len(pl) == 13 && videoIDRe.MatchString(pl[2:]) {
+	if strings.HasPrefix(pl, "RD") && len(pl) == 13 && VideoIDRe.MatchString(pl[2:]) {
 		return pl[2:]
 	}
 	return ""
@@ -47,7 +47,7 @@ func findWatchVideoID(v any) string {
 	switch t := v.(type) {
 	case map[string]any:
 		if we, ok := t["watchEndpoint"].(map[string]any); ok {
-			if vid := str(we["videoId"]); videoIDRe.MatchString(vid) {
+			if vid := str(we["videoId"]); VideoIDRe.MatchString(vid) {
 				return vid
 			}
 		}
@@ -158,8 +158,6 @@ func dedupe(items []Item) []Item {
 	return out
 }
 
-// music search results carry the length as the last run of the 2nd column
-// (or in the fixed column for playlist rows).
 func responsiveDuration(m map[string]any) int {
 	var texts []string
 	for _, c := range []any{
@@ -321,7 +319,6 @@ func findDuration(v any) int {
 	return 0
 }
 
-// New-style "lockup" cards (used by the YouTube home feed and mixes).
 func (c *ytCollected) addLockup(r map[string]any) {
 	id := str(r["contentId"])
 	if id == "" {
