@@ -53,9 +53,12 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/google", s.handleGoogleAuth)
 	mux.HandleFunc("POST /api/v1/auth/logout", s.auth(s.handleLogout))
 	mux.HandleFunc("PUT /api/v1/auth/cookie", s.auth(s.handleUpdateCookie))
+	mux.HandleFunc("GET /api/v1/auth/me", s.auth(s.handleMe))
+	mux.HandleFunc("PUT /api/v1/auth/username", s.auth(s.handleUpdateUsername))
 
 	mux.HandleFunc("GET /api/v1/home", s.auth(s.ytmHandler(s.handleHome)))
 	mux.HandleFunc("GET /api/v1/search", s.auth(s.ytmHandler(s.handleSearch)))
+	mux.HandleFunc("GET /api/v1/search/suggestions", s.auth(s.handleSearchSuggestions))
 	mux.HandleFunc("GET /api/v1/library/playlists", s.auth(s.ytmHandler(s.handleLibrary)))
 	mux.HandleFunc("GET /api/v1/ytplaylist/{id}", s.auth(s.handleYTPlaylistHTTP))
 	mux.HandleFunc("GET /api/v1/queue", s.auth(s.handleQueueHTTP))

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -204,9 +205,99 @@ func (y *Client) browse(ctx context.Context, mode Mode, cookie, browseID, videoT
 
 func (y *Client) Home(ctx context.Context, mode Mode, cookie string) ([]Section, error) {
 	if mode == ModeYouTube {
-		return y.browse(ctx, mode, cookie, "FEwhat_to_watch", "Recommended", true)
+		var (
+			wg       sync.WaitGroup
+			mainSecs []Section
+			mainErr  error
+			podItems []Item
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			mainSecs, mainErr = y.browse(ctx, mode, cookie, "FEwhat_to_watch", "Recommended", true)
+		}()
+		go func() {
+			defer wg.Done()
+			pctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			defer cancel()
+			if secs, err := y.browse(pctx, mode, cookie, "FEpodcasts", "Podcasts", false); err == nil {
+				for _, sec := range secs {
+					podItems = append(podItems, sec.Items...)
+				}
+				podItems = dedupe(podItems)
+				if len(podItems) > 20 {
+					podItems = podItems[:20]
+				}
+			}
+		}()
+		wg.Wait()
+		if mainErr != nil {
+			return nil, mainErr
+		}
+		if len(podItems) > 0 {
+			hasPod := false
+			for i := range mainSecs {
+				if mainSecs[i].Title == "Podcasts" {
+					mainSecs[i].Items = dedupe(append(mainSecs[i].Items, podItems...))
+					hasPod = true
+					break
+				}
+			}
+			if !hasPod {
+				mainSecs = append(mainSecs, Section{Title: "Podcasts", Items: podItems})
+			}
+		}
+		return mainSecs, nil
 	}
 	return y.browse(ctx, mode, cookie, "FEmusic_home", "", false)
+}
+
+// SearchSuggestions returns live autocomplete query suggestions from YouTube.
+func (y *Client) SearchSuggestions(ctx context.Context, mode Mode, q string) ([]string, error) {
+	q = strings.TrimSpace(q)
+	if q == "" {
+		return []string{}, nil
+	}
+	hl, gl := y.defaultHL, y.defaultGL
+	if loc, ok := ctx.Value(localeCtxKey{}).(ytLocale); ok {
+		if loc.hl != "" {
+			hl = loc.hl
+		}
+		if loc.gl != "" {
+			gl = loc.gl
+		}
+	}
+	ds := "yt"
+	if mode == ModeMusic {
+		ds = "yt"
+	}
+	u := fmt.Sprintf("https://suggestqueries-clients6.youtube.com/complete/search?client=firefox&ds=%s&hl=%s&gl=%s&q=%s",
+		ds, url.QueryEscape(hl), url.QueryEscape(gl), url.QueryEscape(q))
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	req.Header.Set("User-Agent", ytmUA)
+	resp, err := y.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return []string{}, nil
+	}
+	var raw []any
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil || len(raw) < 2 {
+		return []string{}, nil
+	}
+	arr, _ := raw[1].([]any)
+	out := make([]string, 0, len(arr))
+	for _, el := range arr {
+		if s, ok := el.(string); ok && strings.TrimSpace(s) != "" {
+			out = append(out, s)
+			if len(out) >= 10 {
+				break
+			}
+		}
+	}
+	return out, nil
 }
 
 func (y *Client) LibraryPlaylists(ctx context.Context, mode Mode, cookie string) ([]Section, error) {

@@ -61,6 +61,10 @@ func (s *Server) authenticateWithGoogle(ctx context.Context, cookie, requestedUs
 		if err := s.store.UpdateUserCookie(uid, cookie); err != nil {
 			return "", "", false, 500, "db error"
 		}
+		_ = s.store.UpdateUserProfile(uid, acc.DisplayName, acc.Email, acc.AvatarURL)
+		if false {
+			return "", "", false, 500, "db error"
+		}
 		tok, err := s.issueSession(uid)
 		if err != nil {
 			return "", "", false, 500, "db error"
@@ -72,7 +76,7 @@ func (s *Server) authenticateWithGoogle(ctx context.Context, cookie, requestedUs
 	// 2. Legacy upgrade: link existing user without google_id if regKey matches.
 	if requestedUsername != "" && s.validRegKey(regKey) {
 		if legacyID, legacyGID, ok := s.store.FindLegacyUserByUsername(requestedUsername); ok && legacyGID == "" {
-			if err := s.store.LinkGoogleAccount(legacyID, acc.GoogleID, cookie); err != nil {
+			if err := s.store.LinkGoogleAccount(legacyID, acc.GoogleID, cookie, acc.DisplayName, acc.Email, acc.AvatarURL); err != nil {
 				return "", "", false, 500, "db error"
 			}
 			tok, err := s.issueSession(legacyID)
@@ -109,7 +113,7 @@ func (s *Server) authenticateWithGoogle(ctx context.Context, cookie, requestedUs
 	b := make([]byte, 32)
 	rand.Read(b)
 	tok := "ytm_" + hex.EncodeToString(b)
-	if _, err := s.store.CreateUserWithSession(name, hashToken(tok), cookie, acc.GoogleID); err != nil {
+	if _, err := s.store.CreateUserWithSession(name, hashToken(tok), cookie, acc.GoogleID, acc.DisplayName, acc.Email, acc.AvatarURL); err != nil {
 		return "", "", false, 500, "db error"
 	}
 	slog.Info("user registered via Google account", "user", name)
@@ -159,4 +163,47 @@ func (s *Server) handleUpdateCookie(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	u := userFrom(r)
+	if u.DisplayName == "" && u.AvatarURL == "" && u.Email == "" && u.Cookie != "" {
+		if acc, err := s.ytm.Account(r.Context(), u.Cookie); err == nil && acc != nil {
+			u.DisplayName = acc.DisplayName
+			u.Email = acc.Email
+			u.AvatarURL = acc.AvatarURL
+			_ = s.store.UpdateUserProfile(u.ID, u.DisplayName, u.Email, u.AvatarURL)
+		}
+	}
+	writeJSON(w, 200, map[string]string{
+		"username":    u.Name,
+		"displayName": u.DisplayName,
+		"email":       u.Email,
+		"avatarUrl":   u.AvatarURL,
+	})
+}
+
+func (s *Server) handleUpdateUsername(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Username string `json:"username"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	name := strings.TrimSpace(in.Username)
+	if !usernameRe.MatchString(name) {
+		jsonErr(w, 400, "username must be 2-32 chars: letters, digits, _ . -")
+		return
+	}
+	u := userFrom(r)
+	if s.store.UsernameTakenByOther(name, u.ID) {
+		jsonErr(w, 409, "username already taken")
+		return
+	}
+	if err := s.store.UpdateUsername(u.ID, name); err != nil {
+		jsonErr(w, 500, "db error")
+		return
+	}
+	writeJSON(w, 200, map[string]string{"username": name})
 }

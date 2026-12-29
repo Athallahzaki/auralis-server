@@ -66,4 +66,6 @@ type AccountInfo struct {
 	GoogleID    string
 	DisplayName string
 	Handle      string
+	Email       string
+	AvatarURL   string
 }

@@ -97,7 +97,7 @@ func findContinuation(v any) string {
 }
 
 func parseAccountInfo(res map[string]any) *AccountInfo {
-	var name, handle, email, channelID string
+	var name, handle, email, avatar, channelID string
 	var walk func(v any)
 	walk = func(v any) {
 		switch t := v.(type) {
@@ -111,6 +111,9 @@ func parseAccountInfo(res map[string]any) *AccountInfo {
 				}
 				if e := strings.TrimSpace(textOf(hdr["email"])); e != "" && email == "" {
 					email = e
+				}
+				if a := strings.TrimSpace(findThumb(hdr["accountPhoto"])); a != "" && avatar == "" {
+					avatar = a
 				}
 			}
 			if be, ok := t["browseEndpoint"].(map[string]any); ok {
@@ -142,7 +145,7 @@ func parseAccountInfo(res map[string]any) *AccountInfo {
 	default:
 		return nil
 	}
-	return &AccountInfo{GoogleID: gid, DisplayName: name, Handle: handle}
+	return &AccountInfo{GoogleID: gid, DisplayName: name, Handle: handle, Email: email, AvatarURL: avatar}
 }
 
 func dedupe(items []Item) []Item {
@@ -221,11 +224,48 @@ func collectPanel(v any, out *[]Item) {
 
 // ---------- regular YouTube result parsing ----------
 
-type ytCollected struct{ videos, mixes, playlists, channels []Item }
+type ytCollected struct{ videos, mixes, podcasts, playlists, channels []Item }
+
+func isShortsURL(v any) bool {
+	url := str(dig(v, "navigationEndpoint", "commandMetadata", "webCommandMetadata", "url"))
+	if strings.HasPrefix(url, "/shorts/") {
+		return true
+	}
+	if dig(v, "navigationEndpoint", "reelWatchEndpoint") != nil {
+		return true
+	}
+	return false
+}
+
+func isFilteredShelf(r map[string]any) bool {
+	title := strings.ToLower(strings.TrimSpace(textOf(r["title"])))
+	if title == "" {
+		title = strings.ToLower(strings.TrimSpace(textOf(dig(r, "header", "richShelfHeaderRenderer", "title"))))
+	}
+	for _, kw := range []string{"shorts", "breaking news", "top news", "latest news", "news", "berita"} {
+		if title == kw || strings.Contains(title, kw) {
+			return true
+		}
+	}
+	icon := strings.ToUpper(str(dig(r, "icon", "iconType")))
+	if strings.Contains(icon, "SHORTS") || strings.Contains(icon, "NEWS") {
+		return true
+	}
+	return false
+}
+
+func isPodcastMeta(parts []string, title string) bool {
+	for _, p := range parts {
+		if strings.Contains(strings.ToLower(p), "podcast") {
+			return true
+		}
+	}
+	return strings.Contains(strings.ToLower(title), "podcast")
+}
 
 func ytVideo(r map[string]any) *Item {
 	id := str(r["videoId"])
-	if id == "" || r["upcomingEventData"] != nil {
+	if id == "" || r["upcomingEventData"] != nil || isShortsURL(r) {
 		return nil
 	}
 	ch := textOf(r["ownerText"])
@@ -339,7 +379,15 @@ func (c *ytCollected) addLockup(r map[string]any) {
 	}
 	it := Item{ID: id, Title: str(dig(r, "metadata", "lockupMetadataViewModel", "title", "content")),
 		Subtitle: strings.Join(parts, " • "), Thumb: findSourceURL(r["contentImage"]), Duration: findDuration(r["contentImage"])}
+	if isShortsURL(r) {
+		return
+	}
 	switch str(r["contentType"]) {
+	case "LOCKUP_CONTENT_TYPE_SHORTS":
+		return
+	case "LOCKUP_CONTENT_TYPE_PODCAST":
+		it.Type = "playlist"
+		c.podcasts = append(c.podcasts, it)
 	case "LOCKUP_CONTENT_TYPE_VIDEO":
 		it.Type = "song"
 		c.videos = append(c.videos, it)
@@ -352,6 +400,8 @@ func (c *ytCollected) addLockup(r map[string]any) {
 				it.SeedVideoID = inferSeedVideoID(id)
 			}
 			c.mixes = append(c.mixes, it)
+		} else if isPodcastMeta(parts, it.Title) {
+			c.podcasts = append(c.podcasts, it)
 		} else {
 			c.playlists = append(c.playlists, it)
 		}
@@ -361,8 +411,16 @@ func (c *ytCollected) addLockup(r map[string]any) {
 func walkYT(v any, c *ytCollected) {
 	switch t := v.(type) {
 	case map[string]any:
-		for _, k := range []string{"adSlotRenderer", "promotedSparklesWebRenderer", "reelItemRenderer"} {
+		for _, k := range []string{
+			"adSlotRenderer", "promotedSparklesWebRenderer",
+			"reelShelfRenderer", "reelItemRenderer", "shortsLockupViewModel",
+		} {
 			if _, ok := t[k]; ok {
+				return
+			}
+		}
+		for _, k := range []string{"richShelfRenderer", "shelfRenderer"} {
+			if r, ok := t[k].(map[string]any); ok && isFilteredShelf(r) {
 				return
 			}
 		}
@@ -422,6 +480,7 @@ func (c *ytCollected) sections(videoTitle string, mixesFirst bool) []Section {
 	if !mixesFirst {
 		add("Mixes", c.mixes)
 	}
+	add("Podcasts", c.podcasts)
 	add("Playlists", c.playlists)
 	add("Channels", c.channels)
 	return out

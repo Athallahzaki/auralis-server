@@ -145,3 +145,19 @@ func (s *Server) handleCreateYT(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 201, map[string]string{"playlistId": id})
 }
+
+
+func (s *Server) handleSearchSuggestions(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		writeJSON(w, 200, map[string]any{"suggestions": []string{}})
+		return
+	}
+	items, err := s.ytm.SearchSuggestions(ytCtx(r), modeOf(r), q)
+	if err != nil {
+		slog.Warn("search suggestions failed", "err", err)
+		writeJSON(w, 200, map[string]any{"suggestions": []string{}})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"suggestions": items})
+}

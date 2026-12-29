@@ -56,8 +56,15 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	// Safe migration for existing databases created before google_id was added.
-	_, _ = db.Exec(`ALTER TABLE users ADD COLUMN google_id TEXT`)
+	// Safe migrations for existing databases.
+	for _, col := range []string{
+		`ALTER TABLE users ADD COLUMN google_id TEXT`,
+		`ALTER TABLE users ADD COLUMN display_name TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE users ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''`,
+	} {
+		_, _ = db.Exec(col)
+	}
 	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_id ON users(google_id) WHERE google_id IS NOT NULL AND google_id != ''`); err != nil {
 		db.Close()
 		return nil, err
