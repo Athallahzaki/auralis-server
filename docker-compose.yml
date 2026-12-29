@@ -3,19 +3,19 @@ services:
     build: .
     restart: unless-stopped
     ports:
-      - "8080:8080"
-    # env_file:
-    #   - .env
+      - "${PORT:-8080}:8080"
     environment:
-      REGISTRATION_KEY: "change-me"   # required header X-Registration-Key to create new users
-      CACHE_THRESHOLD: "3"
-      MAX_CACHE_GB: "20"
-      MAX_CACHE_TRACKS: "5000"
-      OPUS_BITRATE: "96k"
-      LOG_LEVEL: "info"
-      YT_GL: "ID"
-      YT_HL: "id"
-      WEB_DIR: "/app/web"
+      REGISTRATION_KEY: "${REGISTRATION_KEY:-change-me}"
+      CACHE_THRESHOLD: "${CACHE_THRESHOLD:-3}"
+      MAX_CACHE_GB: "${MAX_CACHE_GB:-20}"
+      MAX_CACHE_TRACKS: "${MAX_CACHE_TRACKS:-5000}"
+      MAX_TRANSCODES: "${MAX_TRANSCODES:-4}"
+      OPUS_BITRATE: "${OPUS_BITRATE:-96k}"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+      YT_GL: "${YT_GL:-ID}"
+      YT_HL: "${YT_HL:-id}"
+      YT_PAGE_ID: "${YT_PAGE_ID:-}"
+      WEB_DIR: "${WEB_DIR:-/app/web}"
     volumes:
       - ./data:/data
       - ./cache:/cache
