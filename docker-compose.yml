@@ -17,6 +17,6 @@ services:
       YT_PAGE_ID: "${YT_PAGE_ID:-}"
       WEB_DIR: "${WEB_DIR:-/app/web}"
     volumes:
-      - ./data:/data
-      - ./cache:/cache
+      - ./storage/data:/data
+      - ./storage/cache:/cache
       - ./web:/app/web:ro
